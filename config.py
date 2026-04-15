@@ -13,7 +13,7 @@
 # -------------------------------------------------------------
 # Открой свою Google Таблицу в браузере.
 # В адресной строке: https://docs.google.com/spreadsheets/d/ВОТ_ЭТО/edit
-SPREADSHEET_ID = "1eRMaOeZEXIFLHNYnwKqrt8POtRiW1n8raUVApix1tTc"
+SPREADSHEET_ID = "1TcSFMRqq8zguBJwsqz0-BiDLqTjjpx3JYWdUAMi9izs"
 
 
 # -------------------------------------------------------------
@@ -120,8 +120,8 @@ CASH_COLUMN_ALIASES = {
 BANK_COLUMN_MAPPING = {
     "Период Д": "date",
     "Документ": "comment",
-    "Аналитика Дт": "analytics_dt",   # описание операции
-    "Аналитика Кт": "counterparty",   # контрагент / банк
+    "Аналитика Дт": "analytics_dt",   # при расходе → контрагент
+    "Аналитика Кт": "analytics_kt",   # при доходе → контрагент
     "Сумма для ДДС": "amount",
     "Статья": "article",
 }
@@ -134,6 +134,8 @@ BANK_COLUMN_ALIASES = {
     "Сумма ДДС": "amount",
     "Сумма": "amount",
     "Статья ДДС": "article",
+    "Аналитика КТ": "analytics_kt",
+    "Аналитика ДТ": "analytics_dt",
 }
 
 
@@ -145,6 +147,13 @@ BANK_COLUMN_ALIASES = {
 #   сумма < 0  →  EXPENSE_VALUE (расход), сумма становится положительной
 INCOME_VALUE = "Приход"
 EXPENSE_VALUE = "Расход"
+RETURN_TYPE = "Возврат"   # Особый тип — вычитается из приходов
+
+# Слова в названии статьи, которые означают возврат (без учёта регистра).
+# Такие строки будут помечены как RETURN_TYPE и вычтены из суммы приходов.
+RETURN_ARTICLE_PATTERNS = [
+    "возврат",
+]
 
 
 # =============================================================

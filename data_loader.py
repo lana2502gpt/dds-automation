@@ -32,6 +32,8 @@ from config import (
     SOURCE_TYPE_BANK,
     INCOME_VALUE,
     EXPENSE_VALUE,
+    RETURN_TYPE,
+    RETURN_ARTICLE_PATTERNS,
     MIN_COLUMNS,
 )
 from database import init_db, save_transactions
@@ -212,6 +214,29 @@ def load_sheet(
         else:
             new_df["type"] = None
 
+        # --- Контрагент из аналитик для банковских листов ---
+        if source_type == SOURCE_TYPE_BANK:
+            has_dt = "analytics_dt" in new_df.columns
+            has_kt = "analytics_kt" in new_df.columns
+            if has_dt or has_kt:
+                def _assign_bank_counterparty(row):
+                    # При расходе (−) → Аналитика Дт; при доходе (+) → Аналитика Кт
+                    if row.get("type") == EXPENSE_VALUE:
+                        return _extract_first_line(row.get("analytics_dt") if has_dt else "")
+                    else:
+                        return _extract_first_line(row.get("analytics_kt") if has_kt else "")
+                new_df["counterparty"] = new_df.apply(_assign_bank_counterparty, axis=1)
+
+        # --- Пометка возвратов ---
+        # Строки с "возврат" в названии статьи и типом "Приход" → тип "Возврат"
+        if "article" in new_df.columns and RETURN_ARTICLE_PATTERNS:
+            pattern = "|".join(RETURN_ARTICLE_PATTERNS)
+            return_mask = (
+                new_df["article"].str.lower().str.contains(pattern, na=False, regex=True)
+                & (new_df["type"] == INCOME_VALUE)
+            )
+            new_df.loc[return_mask, "type"] = RETURN_TYPE
+
         # Убираем строки без даты
         before = len(new_df)
         if "date" in new_df.columns:
@@ -320,6 +345,18 @@ def run_full_update() -> dict:
 # ---------------------------------------------------------------
 # Вспомогательные функции
 # ---------------------------------------------------------------
+
+def _extract_first_line(text) -> "str | None":
+    """
+    Берёт только первую строку из многострочного текста.
+    Пример:
+      'Мегадента ЗАО\n2015-Е00002083 от 01.12.2015\n...' → 'Мегадента ЗАО'
+    """
+    if not text or not str(text).strip():
+        return None
+    first = str(text).split("\n")[0].strip()
+    return first if first else None
+
 
 def _parse_date(value) -> "pd.Timestamp | None":
     """Парсит дату в различных форматах: DD.MM.YYYY, YYYY-MM-DD и др."""

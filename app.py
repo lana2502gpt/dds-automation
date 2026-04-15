@@ -11,19 +11,21 @@ import streamlit as st
 import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
-from datetime import date, timedelta, datetime
+from datetime import date, timedelta
 import io
 
 from database import (
     load_transactions,
-    load_all_transactions,
     get_last_update,
     get_unique_values,
     get_db_stats,
     init_db,
 )
 from data_loader import run_full_update
-from config import INCOME_VALUE, EXPENSE_VALUE, SOURCE_TYPE_CASH, SOURCE_TYPE_BANK
+from config import (
+    INCOME_VALUE, EXPENSE_VALUE, RETURN_TYPE,
+    SOURCE_TYPE_CASH, SOURCE_TYPE_BANK,
+)
 
 # ---------------------------------------------------------------
 # Настройки страницы
@@ -35,29 +37,11 @@ st.set_page_config(
     initial_sidebar_state="expanded",
 )
 
-# ---------------------------------------------------------------
-# Стили
-# ---------------------------------------------------------------
+# Минимальный CSS — только то что не ломает тёмную тему
 st.markdown("""
 <style>
-    /* Метрики */
-    [data-testid="stMetric"] {
-        background-color: #f8f9fa;
-        border: 1px solid #e9ecef;
-        border-radius: 8px;
-        padding: 12px 16px;
-    }
-    /* Заголовок */
-    .main-title {
-        font-size: 1.8rem;
-        font-weight: 700;
-        color: #1a1a2e;
-        margin-bottom: 0.2rem;
-    }
-    /* Положительная сумма */
-    .amount-positive { color: #28a745; font-weight: 600; }
-    /* Отрицательная сумма */
-    .amount-negative { color: #dc3545; font-weight: 600; }
+    .main-title { font-size: 1.6rem; font-weight: 700; margin-bottom: 0.2rem; }
+    .total-row  { font-weight: 700; }
 </style>
 """, unsafe_allow_html=True)
 
@@ -66,68 +50,79 @@ st.markdown("""
 # Вспомогательные функции
 # ---------------------------------------------------------------
 
-def format_currency(value: float) -> str:
-    """Форматирует число как денежную сумму: 1234567.89 → '1 234 568 ₽'"""
-    if pd.isna(value):
+def fmt(value: float) -> str:
+    """1 234 567.89 → '1 234 568 ₽'"""
+    if pd.isna(value) or value is None:
         return "0 ₽"
-    return f"{value:,.0f} ₽".replace(",", " ")
+    return f"{value:,.0f} ₽".replace(",", "\u2009")   # тонкий пробел
 
 
 def get_date_range(period: str) -> tuple[date, date]:
-    """Возвращает (дата_начала, дата_конца) для выбранного периода."""
     today = date.today()
-
     if period == "Сегодня":
         return today, today
     elif period == "Текущая неделя":
-        start = today - timedelta(days=today.weekday())
-        return start, today
+        return today - timedelta(days=today.weekday()), today
     elif period == "Текущий месяц":
         return today.replace(day=1), today
     elif period == "Текущий квартал":
-        quarter_start_month = ((today.month - 1) // 3) * 3 + 1
-        return today.replace(month=quarter_start_month, day=1), today
-    elif period == "Текущий год":
-        return today.replace(month=1, day=1), today
-    elif period == "С начала года":
+        m = ((today.month - 1) // 3) * 3 + 1
+        return today.replace(month=m, day=1), today
+    elif period == "Текущий год" or period == "С начала года":
         return today.replace(month=1, day=1), today
     elif period == "Прошлый месяц":
-        first_day = today.replace(day=1)
-        last_day_prev = first_day - timedelta(days=1)
-        return last_day_prev.replace(day=1), last_day_prev
+        first = today.replace(day=1)
+        last = first - timedelta(days=1)
+        return last.replace(day=1), last
     elif period == "Прошлый год":
         return date(today.year - 1, 1, 1), date(today.year - 1, 12, 31)
-    elif period == "Все данные":
+    else:  # Все данные
         return date(2000, 1, 1), today
-    else:
-        return today.replace(month=1, day=1), today
 
 
-@st.cache_data(ttl=300)  # Кэш на 5 минут
-def get_cached_data():
-    """Загружает все данные из БД (кэшируется на 5 мин)."""
-    return load_all_transactions()
+def add_totals_row(df: pd.DataFrame, label_col: str, sum_cols: list, label="ИТОГО") -> pd.DataFrame:
+    """Добавляет строку итогов в конец DataFrame."""
+    totals = {label_col: label}
+    for col in sum_cols:
+        if col in df.columns:
+            totals[col] = df[col].sum() if df[col].dtype in ["float64", "int64"] else ""
+    for col in df.columns:
+        if col not in totals:
+            totals[col] = ""
+    return pd.concat([df, pd.DataFrame([totals])], ignore_index=True)
+
+
+@st.cache_data(ttl=300)
+def cached_load(date_from, date_to, types, articles, counterparties, source_types, branches, wallets):
+    return load_transactions(
+        date_from=date_from, date_to=date_to,
+        types=types or None,
+        articles=articles or None,
+        counterparties=counterparties or None,
+        source_types=source_types or None,
+        branches=branches or None,
+        wallets=wallets or None,
+    )
 
 
 def clear_cache():
-    """Очищает кэш Streamlit."""
-    get_cached_data.clear()
+    cached_load.clear()
 
 
 # ---------------------------------------------------------------
-# Инициализация
+# Инициализация БД
 # ---------------------------------------------------------------
 init_db()
 
 
-# ---------------------------------------------------------------
-# БОКОВАЯ ПАНЕЛЬ — Фильтры и обновление
-# ---------------------------------------------------------------
+# ===============================================================
+# БОКОВАЯ ПАНЕЛЬ
+# ===============================================================
 with st.sidebar:
     st.markdown("## 💰 ДДС Дашборд")
     st.divider()
 
-    # --- Кнопка обновления ---
+    # --- Обновление данных ---
     st.markdown("### 🔄 Данные")
     last_update = get_last_update()
     if last_update:
@@ -150,25 +145,16 @@ with st.sidebar:
     # --- Период ---
     st.markdown("### 📅 Период")
     period_options = [
-        "Текущий месяц",
-        "Текущий квартал",
-        "Текущий год",
-        "С начала года",
-        "Сегодня",
-        "Текущая неделя",
-        "Прошлый месяц",
-        "Прошлый год",
-        "Все данные",
-        "Произвольный",
+        "Текущий месяц", "Текущий квартал", "С начала года",
+        "Текущий год", "Сегодня", "Текущая неделя",
+        "Прошлый месяц", "Прошлый год", "Все данные", "Произвольный",
     ]
     selected_period = st.selectbox("Период", period_options, index=0, label_visibility="collapsed")
 
     if selected_period == "Произвольный":
-        col1, col2 = st.columns(2)
-        with col1:
-            date_from = st.date_input("С", value=date.today().replace(day=1))
-        with col2:
-            date_to = st.date_input("По", value=date.today())
+        c1, c2 = st.columns(2)
+        date_from = c1.date_input("С", value=date.today().replace(day=1))
+        date_to   = c2.date_input("По", value=date.today())
     else:
         date_from, date_to = get_date_range(selected_period)
         st.caption(f"{date_from.strftime('%d.%m.%Y')} — {date_to.strftime('%d.%m.%Y')}")
@@ -178,93 +164,89 @@ with st.sidebar:
     # --- Фильтры ---
     st.markdown("### 🔍 Фильтры")
 
-    # Тип операции
     type_filter = st.multiselect(
         "Тип операции",
-        options=[INCOME_VALUE, EXPENSE_VALUE],
+        options=[INCOME_VALUE, RETURN_TYPE, EXPENSE_VALUE],
         default=[],
         placeholder="Все типы",
     )
-
-    # Источник
     source_filter = st.multiselect(
         "Источник",
         options=[SOURCE_TYPE_CASH, SOURCE_TYPE_BANK],
         default=[],
         placeholder="Все источники",
     )
-
-    # Статьи ДДС
-    all_articles = get_unique_values("article")
     article_filter = st.multiselect(
         "Статья ДДС",
-        options=all_articles,
+        options=get_unique_values("article"),
         default=[],
         placeholder="Все статьи",
     )
-
-    # Контрагенты
-    all_counterparties = get_unique_values("counterparty")
     counterparty_filter = st.multiselect(
         "Контрагент",
-        options=all_counterparties,
+        options=get_unique_values("counterparty"),
         default=[],
         placeholder="Все контрагенты",
     )
-
-    # Филиал (только для наличных)
-    all_branches = get_unique_values("branch")
     branch_filter = st.multiselect(
         "Филиал",
-        options=all_branches,
+        options=get_unique_values("branch"),
         default=[],
         placeholder="Все филиалы",
     )
-
-    # Кошелёк
-    all_wallets = get_unique_values("wallet")
     wallet_filter = st.multiselect(
         "Кошелёк",
-        options=all_wallets,
+        options=get_unique_values("wallet"),
         default=[],
         placeholder="Все кошельки",
     )
 
     st.divider()
-    st.caption("Проект ДДС Автоматизация")
+
+    # --- Настройки отображения ---
+    st.markdown("### ⚙️ Настройки")
+    with st.expander("Показать/скрыть блоки"):
+        show_bar    = st.checkbox("График по периодам",        value=True)
+        show_pie    = st.checkbox("Структура (круговая)",      value=True)
+        show_cum    = st.checkbox("Баланс нарастающим итогом", value=True)
+        show_art_chart  = st.checkbox("Диаграмма статей ДДС", value=True)
+        show_pivot  = st.checkbox("Сводная статья × месяц",   value=True)
+        show_branch_chart = st.checkbox("Диаграмма по филиалам", value=True)
+        show_cp_charts = st.checkbox("Диаграммы контрагентов", value=True)
+
+    st.divider()
+    st.caption("ДДС Автоматизация")
 
 
 # ---------------------------------------------------------------
-# ЗАГРУЗКА И ФИЛЬТРАЦИЯ ДАННЫХ
+# ЗАГРУЗКА ДАННЫХ
 # ---------------------------------------------------------------
-df_all = load_transactions(
+df_all = cached_load(
     date_from=date_from.strftime("%Y-%m-%d"),
     date_to=date_to.strftime("%Y-%m-%d"),
-    types=type_filter if type_filter else None,
-    articles=article_filter if article_filter else None,
-    counterparties=counterparty_filter if counterparty_filter else None,
-    source_types=source_filter if source_filter else None,
-    branches=branch_filter if branch_filter else None,
-    wallets=wallet_filter if wallet_filter else None,
+    types=tuple(type_filter),
+    articles=tuple(article_filter),
+    counterparties=tuple(counterparty_filter),
+    source_types=tuple(source_filter),
+    branches=tuple(branch_filter),
+    wallets=tuple(wallet_filter),
 )
 
 # ---------------------------------------------------------------
-# ОСНОВНАЯ ОБЛАСТЬ
+# ЗАГОЛОВОК
 # ---------------------------------------------------------------
 st.markdown('<p class="main-title">💰 Движение Денежных Средств</p>', unsafe_allow_html=True)
 
-# Проверка наличия данных
 stats = get_db_stats()
 if stats["total"] == 0:
     st.info(
-        "**Данных пока нет.** Нажми кнопку **🔄 Обновить данные** в левой панели, "
-        "чтобы загрузить данные из Google Sheets.\n\n"
-        "Если возникла ошибка — смотри инструкцию в файле **CLAUDE.md**."
+        "**Данных пока нет.** Нажми **🔄 Обновить данные** в левой панели.\n\n"
+        "Если ошибка — смотри **CLAUDE.md** → раздел «Если что-то пошло не так»."
     )
     st.stop()
 
 if df_all.empty:
-    st.warning("По выбранным фильтрам данных нет. Попробуй изменить период или убери фильтры.")
+    st.warning("По выбранным фильтрам данных нет. Измени период или убери фильтры.")
     st.stop()
 
 
@@ -284,145 +266,131 @@ tab1, tab2, tab3, tab4, tab5 = st.tabs([
 # ВКЛАДКА 1 — ОБЗОР
 # ===============================================================
 with tab1:
-    # Разделяем приходы и расходы
-    df_income = df_all[df_all["type"] == INCOME_VALUE] if "type" in df_all.columns else pd.DataFrame()
+    # Разбиваем по типам
+    df_income  = df_all[df_all["type"] == INCOME_VALUE]  if "type" in df_all.columns else pd.DataFrame()
+    df_returns = df_all[df_all["type"] == RETURN_TYPE]   if "type" in df_all.columns else pd.DataFrame()
     df_expense = df_all[df_all["type"] == EXPENSE_VALUE] if "type" in df_all.columns else pd.DataFrame()
 
-    total_income = df_income["amount"].sum() if not df_income.empty else 0
-    total_expense = df_expense["amount"].sum() if not df_expense.empty else 0
-    balance = total_income - total_expense
-    total_count = len(df_all)
+    total_income  = float(df_income["amount"].sum())  if not df_income.empty  else 0.0
+    total_returns = float(df_returns["amount"].sum()) if not df_returns.empty else 0.0
+    total_expense = float(df_expense["amount"].sum()) if not df_expense.empty else 0.0
+    net_income = total_income - total_returns
+    balance    = net_income - total_expense
 
-    # --- KPI карточки ---
-    col1, col2, col3, col4 = st.columns(4)
-    with col1:
-        st.metric(
-            "💚 Итого приход",
-            format_currency(total_income),
-            delta=None,
-        )
-    with col2:
-        st.metric(
-            "❤️ Итого расход",
-            format_currency(total_expense),
-        )
-    with col3:
-        delta_color = "normal" if balance >= 0 else "inverse"
-        st.metric(
-            "💰 Баланс",
-            format_currency(balance),
-            delta=f"{'↑' if balance >= 0 else '↓'} {format_currency(abs(balance))}",
-            delta_color=delta_color,
-        )
-    with col4:
-        st.metric("📝 Операций", f"{total_count:,}".replace(",", " "))
+    # --- KPI (5 карточек) ---
+    c1, c2, c3, c4, c5 = st.columns(5)
+    c1.metric("💚 Приход (брутто)",   fmt(total_income))
+    c2.metric("🔄 Возвраты",          fmt(total_returns))
+    c3.metric("💚 Приход (нетто)",    fmt(net_income))
+    c4.metric("❤️ Расход",            fmt(total_expense))
+    c5.metric("💰 Баланс",            fmt(balance),
+              delta=f"{'▲' if balance >= 0 else '▼'} {fmt(abs(balance))}",
+              delta_color="normal" if balance >= 0 else "inverse")
+
+    # --- Итоговая строка при фильтрации ---
+    if not df_all.empty:
+        with st.expander("📊 Итоги по выборке", expanded=True):
+            summary_data = {
+                "Показатель": ["Приход (брутто)", "Возвраты", "Приход (нетто)", "Расход", "Баланс", "Операций"],
+                "Значение":   [fmt(total_income), fmt(total_returns), fmt(net_income),
+                               fmt(total_expense), fmt(balance), f"{len(df_all):,}".replace(",", "\u2009")],
+            }
+            st.dataframe(pd.DataFrame(summary_data), hide_index=True, use_container_width=False)
 
     st.divider()
 
     # --- График по периодам ---
-    if "date" in df_all.columns and not df_all.empty:
-        # Определяем группировку по периоду
+    if show_bar and "date" in df_all.columns:
         total_days = (date_to - date_from).days
-        if total_days <= 31:
-            freq = "D"
-            freq_label = "день"
-        elif total_days <= 93:
-            freq = "W"
-            freq_label = "неделю"
-        elif total_days <= 730:
-            freq = "ME"
-            freq_label = "месяц"
-        else:
-            freq = "QE"
-            freq_label = "квартал"
+        if total_days <= 31:   freq, freq_label = "D", "дням"
+        elif total_days <= 93: freq, freq_label = "W", "неделям"
+        elif total_days <= 730:freq, freq_label = "M", "месяцам"
+        else:                  freq, freq_label = "Q", "кварталам"
 
-        # Группируем данные
         df_plot = df_all.copy()
-        df_plot["period"] = df_plot["date"].dt.to_period(freq[0]).astype(str)
+        df_plot["period"] = df_plot["date"].dt.to_period(freq).astype(str)
 
-        grouped = df_plot.groupby(["period", "type"])["amount"].sum().reset_index()
-        grouped_pivot = grouped.pivot(index="period", columns="type", values="amount").fillna(0)
+        # Считаем: нетто-приход = Приход - Возврат
+        income_by_period = (
+            df_plot[df_plot["type"].isin([INCOME_VALUE, RETURN_TYPE])]
+            .assign(signed=lambda d: d.apply(
+                lambda r: r["amount"] if r["type"] == INCOME_VALUE else -r["amount"], axis=1))
+            .groupby("period")["signed"].sum()
+        )
+        expense_by_period = (
+            df_plot[df_plot["type"] == EXPENSE_VALUE]
+            .groupby("period")["amount"].sum()
+        )
 
-        col_left, col_right = st.columns([2, 1])
+        col_l, col_r = st.columns([2, 1])
 
-        with col_left:
-            st.markdown(f"**Приходы и расходы по {freq_label}м**")
-            if not grouped_pivot.empty:
-                fig_bar = go.Figure()
+        with col_l:
+            st.markdown(f"**Приходы и расходы по {freq_label}**")
+            fig_bar = go.Figure()
+            if not income_by_period.empty:
+                fig_bar.add_trace(go.Bar(
+                    name="Приход (нетто)", x=income_by_period.index,
+                    y=income_by_period.values, marker_color="#28a745", opacity=0.85,
+                ))
+            if not expense_by_period.empty:
+                fig_bar.add_trace(go.Bar(
+                    name="Расход", x=expense_by_period.index,
+                    y=expense_by_period.values, marker_color="#dc3545", opacity=0.85,
+                ))
+            fig_bar.update_layout(
+                barmode="group", xaxis_title="", yaxis_title="Сумма, ₽",
+                legend=dict(orientation="h", y=1.02, x=1, xanchor="right", yanchor="bottom"),
+                margin=dict(l=0, r=0, t=30, b=0), height=350,
+            )
+            fig_bar.update_yaxes(tickformat=",.0f")
+            st.plotly_chart(fig_bar, use_container_width=True)
 
-                if INCOME_VALUE in grouped_pivot.columns:
-                    fig_bar.add_trace(go.Bar(
-                        name="Приход",
-                        x=grouped_pivot.index,
-                        y=grouped_pivot[INCOME_VALUE],
-                        marker_color="#28a745",
-                        opacity=0.85,
+        if show_pie:
+            with col_r:
+                st.markdown("**Структура**")
+                vals  = [v for v in [net_income, total_expense] if v > 0]
+                labs  = [l for l, v in zip(["Приход нетто", "Расход"], [net_income, total_expense]) if v > 0]
+                clrs  = [c for c, v in zip(["#28a745", "#dc3545"], [net_income, total_expense]) if v > 0]
+                if vals:
+                    fig_pie = go.Figure(go.Pie(
+                        labels=labs, values=vals, marker_colors=clrs,
+                        hole=0.45, textinfo="label+percent",
                     ))
+                    fig_pie.update_layout(showlegend=False, margin=dict(l=0, r=0, t=10, b=0), height=350)
+                    st.plotly_chart(fig_pie, use_container_width=True)
 
-                if EXPENSE_VALUE in grouped_pivot.columns:
-                    fig_bar.add_trace(go.Bar(
-                        name="Расход",
-                        x=grouped_pivot.index,
-                        y=grouped_pivot[EXPENSE_VALUE],
-                        marker_color="#dc3545",
-                        opacity=0.85,
-                    ))
-
-                fig_bar.update_layout(
-                    barmode="group",
-                    xaxis_title="",
-                    yaxis_title="Сумма, ₽",
-                    legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
-                    margin=dict(l=0, r=0, t=30, b=0),
-                    height=350,
-                    plot_bgcolor="white",
-                )
-                fig_bar.update_yaxes(tickformat=",.0f", separatethousands=True)
-                st.plotly_chart(fig_bar, use_container_width=True)
-
-        with col_right:
-            st.markdown("**Структура за период**")
-            if total_income > 0 or total_expense > 0:
-                fig_pie = go.Figure(data=[go.Pie(
-                    labels=["Приход", "Расход"],
-                    values=[total_income, total_expense],
-                    marker_colors=["#28a745", "#dc3545"],
-                    hole=0.4,
-                    textinfo="label+percent",
-                )])
-                fig_pie.update_layout(
-                    showlegend=False,
-                    margin=dict(l=0, r=0, t=10, b=0),
-                    height=350,
-                )
-                st.plotly_chart(fig_pie, use_container_width=True)
-
-    # --- График баланса нарастающим итогом ---
-    st.markdown("**Баланс нарастающим итогом**")
-    if "date" in df_all.columns and not df_all.empty:
-        df_balance = df_all.copy().sort_values("date")
-        df_balance["signed_amount"] = df_balance.apply(
-            lambda r: r["amount"] if r.get("type") == INCOME_VALUE else -r["amount"],
+    # --- Баланс нарастающим итогом ---
+    if show_cum and "date" in df_all.columns:
+        st.markdown("**Баланс нарастающим итогом**")
+        df_cum = df_all.copy().sort_values("date")
+        df_cum["signed"] = df_cum.apply(
+            lambda r: r["amount"] if r["type"] == INCOME_VALUE
+                      else (-r["amount"] if r["type"] == RETURN_TYPE else -r["amount"]),
             axis=1,
         )
-        df_balance["cumulative"] = df_balance["signed_amount"].cumsum()
-
-        fig_line = px.line(
-            df_balance,
-            x="date",
-            y="cumulative",
-            color_discrete_sequence=["#007bff"],
-        )
+        df_cum["cumulative"] = df_cum["signed"].cumsum()
+        fig_line = px.line(df_cum, x="date", y="cumulative",
+                           color_discrete_sequence=["#007bff"])
         fig_line.add_hline(y=0, line_dash="dash", line_color="gray", opacity=0.5)
         fig_line.update_layout(
-            xaxis_title="",
-            yaxis_title="Накопленный баланс, ₽",
-            margin=dict(l=0, r=0, t=10, b=0),
-            height=280,
-            plot_bgcolor="white",
+            xaxis_title="", yaxis_title="Накопленный баланс, ₽",
+            margin=dict(l=0, r=0, t=10, b=0), height=280,
         )
         fig_line.update_yaxes(tickformat=",.0f")
         st.plotly_chart(fig_line, use_container_width=True)
+
+    # --- Excel всего обзора ---
+    buf = io.BytesIO()
+    with pd.ExcelWriter(buf, engine="openpyxl") as w:
+        pd.DataFrame(summary_data).to_excel(w, sheet_name="Итоги", index=False)
+        df_all.to_excel(w, sheet_name="Данные", index=False)
+    buf.seek(0)
+    st.download_button(
+        "📥 Скачать Excel (вся выборка)",
+        data=buf,
+        file_name=f"DDS_{date_from.strftime('%Y%m%d')}_{date_to.strftime('%Y%m%d')}.xlsx",
+        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    )
 
 
 # ===============================================================
@@ -430,83 +398,93 @@ with tab1:
 # ===============================================================
 with tab2:
     if "article" not in df_all.columns or df_all["article"].isna().all():
-        st.info("Нет данных по статьям ДДС. Проверь названия столбцов в config.py.")
+        st.info("Нет данных по статьям. Проверь названия столбцов в config.py.")
     else:
+        analysis_type = st.radio(
+            "Анализировать:",
+            options=[EXPENSE_VALUE, INCOME_VALUE, RETURN_TYPE, "Все"],
+            horizontal=True,
+        )
+
         df_art = df_all[df_all["article"].notna() & (df_all["article"] != "")].copy()
+        if analysis_type != "Все":
+            df_art = df_art[df_art["type"] == analysis_type]
 
         if df_art.empty:
-            st.warning("Нет данных по статьям.")
+            st.warning(f"Нет данных типа «{analysis_type}».")
         else:
-            # Выбор типа для анализа
-            analysis_type = st.radio(
-                "Анализировать:",
-                options=[EXPENSE_VALUE, INCOME_VALUE, "Все"],
-                horizontal=True,
+            art_sum = (
+                df_art.groupby("article")["amount"]
+                .agg(sum="sum", count="count")
+                .reset_index()
+                .rename(columns={"article": "Статья", "sum": "Сумма", "count": "Операций"})
+                .sort_values("Сумма", ascending=False)
+            )
+            art_sum["Доля, %"] = (art_sum["Сумма"] / art_sum["Сумма"].sum() * 100).round(1)
+
+            col_l, col_r = st.columns([3, 2])
+
+            if show_art_chart:
+                with col_l:
+                    st.markdown(f"**Топ статей — {analysis_type}**")
+                    colors = ["#ffc107", "#dc3545"] if analysis_type == EXPENSE_VALUE else \
+                             ["#fd7e14", "#dc3545"] if analysis_type == RETURN_TYPE else \
+                             ["#a8d5e2", "#28a745"]
+                    fig_h = px.bar(
+                        art_sum.head(20).sort_values("Сумма"),
+                        x="Сумма", y="Статья", orientation="h",
+                        text=art_sum.head(20).sort_values("Сумма")["Сумма"].apply(fmt),
+                        color="Сумма", color_continuous_scale=colors,
+                    )
+                    fig_h.update_layout(
+                        xaxis_title="", yaxis_title="", showlegend=False,
+                        coloraxis_showscale=False,
+                        margin=dict(l=0, r=130, t=10, b=0),
+                        height=max(350, len(art_sum.head(20)) * 38),
+                    )
+                    fig_h.update_traces(textposition="outside")
+                    st.plotly_chart(fig_h, use_container_width=True)
+
+            with col_r:
+                st.markdown("**Таблица с итогом**")
+                # Добавляем итоговую строку
+                display = art_sum[["Статья", "Сумма", "Доля, %", "Операций"]].copy()
+                totals  = pd.DataFrame([{
+                    "Статья": "ИТОГО", "Сумма": art_sum["Сумма"].sum(),
+                    "Доля, %": 100.0,  "Операций": art_sum["Операций"].sum(),
+                }])
+                display = pd.concat([display, totals], ignore_index=True)
+                display["Сумма"] = display["Сумма"].apply(fmt)
+                st.dataframe(display, hide_index=True, use_container_width=True)
+
+            # Excel для статей
+            buf2 = io.BytesIO()
+            with pd.ExcelWriter(buf2, engine="openpyxl") as w:
+                art_sum.to_excel(w, sheet_name="Статьи", index=False)
+            buf2.seek(0)
+            st.download_button(
+                "📥 Скачать Excel (статьи)",
+                data=buf2,
+                file_name=f"Статьи_{date_from.strftime('%Y%m%d')}_{date_to.strftime('%Y%m%d')}.xlsx",
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
             )
 
-            if analysis_type != "Все":
-                df_art = df_art[df_art["type"] == analysis_type]
-
-            if df_art.empty:
-                st.warning(f"Нет данных типа '{analysis_type}'.")
-            else:
-                art_summary = (
-                    df_art.groupby("article")["amount"]
-                    .agg(["sum", "count"])
-                    .reset_index()
-                    .rename(columns={"article": "Статья", "sum": "Сумма", "count": "Операций"})
-                    .sort_values("Сумма", ascending=False)
+            # Сводная статья × месяц
+            if show_pivot and "date" in df_art.columns:
+                st.markdown("**Статья × Месяц (сводная)**")
+                df_art2 = df_art.copy()
+                df_art2["month"] = df_art2["date"].dt.to_period("M").astype(str)
+                pivot = (
+                    df_art2.groupby(["article", "month"])["amount"]
+                    .sum().unstack(fill_value=0)
                 )
-                art_summary["Доля, %"] = (art_summary["Сумма"] / art_summary["Сумма"].sum() * 100).round(1)
-                art_summary["Сумма (руб)"] = art_summary["Сумма"].apply(format_currency)
-
-                col_left, col_right = st.columns([3, 2])
-
-                with col_left:
-                    # Горизонтальный бар
-                    st.markdown(f"**Топ статей по сумме — {analysis_type}**")
-                    fig_hbar = px.bar(
-                        art_summary.head(20).sort_values("Сумма"),
-                        x="Сумма",
-                        y="Статья",
-                        orientation="h",
-                        text="Сумма (руб)",
-                        color="Сумма",
-                        color_continuous_scale=["#ffc107", "#dc3545"] if analysis_type == EXPENSE_VALUE else ["#a8d5e2", "#28a745"],
-                    )
-                    fig_hbar.update_layout(
-                        xaxis_title="",
-                        yaxis_title="",
-                        showlegend=False,
-                        coloraxis_showscale=False,
-                        margin=dict(l=0, r=120, t=10, b=0),
-                        height=max(350, len(art_summary.head(20)) * 35),
-                        plot_bgcolor="white",
-                    )
-                    fig_hbar.update_traces(textposition="outside")
-                    st.plotly_chart(fig_hbar, use_container_width=True)
-
-                with col_right:
-                    st.markdown("**Сводная таблица по статьям**")
-                    st.dataframe(
-                        art_summary[["Статья", "Сумма (руб)", "Доля, %", "Операций"]],
-                        use_container_width=True,
-                        hide_index=True,
-                    )
-
-                # Сводная таблица статья × месяц
-                st.markdown("**Статья ДДС × Месяц (сводная)**")
-                if "date" in df_art.columns:
-                    df_art = df_art.copy()
-                    df_art["month"] = df_art["date"].dt.to_period("M").astype(str)
-                    pivot = (
-                        df_art.groupby(["article", "month"])["amount"]
-                        .sum()
-                        .unstack(fill_value=0)
-                    )
-                    pivot_display = pivot.map(lambda x: f"{x:,.0f}".replace(",", " ") if x != 0 else "—")
-                    pivot_display.index.name = "Статья"
-                    st.dataframe(pivot_display, use_container_width=True)
+                # Добавляем итог по строкам и колонкам
+                pivot["ИТОГО"] = pivot.sum(axis=1)
+                totals_row = pivot.sum(axis=0).rename("ИТОГО")
+                pivot = pd.concat([pivot, totals_row.to_frame().T])
+                pivot.index.name = "Статья"
+                pivot_disp = pivot.map(lambda x: fmt(x) if x != 0 else "—")
+                st.dataframe(pivot_disp, use_container_width=True)
 
 
 # ===============================================================
@@ -514,82 +492,94 @@ with tab2:
 # ===============================================================
 with tab3:
     if "branch" not in df_all.columns or df_all["branch"].isna().all():
-        st.info("Нет данных по филиалам. Присутствует только в листах наличных.")
+        st.info("Нет данных по филиалам (только в листах наличных).")
     else:
         df_br = df_all[df_all["branch"].notna() & (df_all["branch"] != "")].copy()
-
         if df_br.empty:
             st.warning("Нет данных по филиалам.")
         else:
-            br_summary = (
-                df_br.groupby(["branch", "type"])["amount"]
-                .sum()
-                .unstack(fill_value=0)
-                .reset_index()
-                .rename(columns={"branch": "Филиал"})
-            )
-            if INCOME_VALUE in br_summary.columns:
-                br_summary = br_summary.rename(columns={INCOME_VALUE: "Приход"})
-            if EXPENSE_VALUE in br_summary.columns:
-                br_summary = br_summary.rename(columns={EXPENSE_VALUE: "Расход"})
-            if "Приход" not in br_summary.columns:
-                br_summary["Приход"] = 0
-            if "Расход" not in br_summary.columns:
-                br_summary["Расход"] = 0
-            br_summary["Баланс"] = br_summary["Приход"] - br_summary["Расход"]
-            br_summary = br_summary.sort_values("Баланс", ascending=False)
+            # Считаем по каждому филиалу
+            br_agg = df_br.groupby(["branch", "type"])["amount"].sum().unstack(fill_value=0).reset_index()
+            br_agg.columns.name = None
+            for col in [INCOME_VALUE, RETURN_TYPE, EXPENSE_VALUE]:
+                if col not in br_agg.columns:
+                    br_agg[col] = 0.0
+            br_agg["Нетто-приход"] = br_agg[INCOME_VALUE] - br_agg[RETURN_TYPE]
+            br_agg["Баланс"]       = br_agg["Нетто-приход"] - br_agg[EXPENSE_VALUE]
+            br_agg = br_agg.rename(columns={
+                "branch": "Филиал",
+                INCOME_VALUE: "Приход (брутто)",
+                RETURN_TYPE:  "Возвраты",
+                EXPENSE_VALUE: "Расход",
+            })
+            br_agg = br_agg.sort_values("Баланс", ascending=False)
 
-            # KPI по всем филиалам
-            col1, col2, col3 = st.columns(3)
-            with col1:
-                st.metric("💚 Приход (все филиалы)", format_currency(br_summary["Приход"].sum()))
-            with col2:
-                st.metric("❤️ Расход (все филиалы)", format_currency(br_summary["Расход"].sum()))
-            with col3:
-                st.metric("💰 Баланс (все филиалы)", format_currency(br_summary["Баланс"].sum()))
-
+            # KPI
+            c1, c2, c3 = st.columns(3)
+            c1.metric("💚 Приход нетто (все)", fmt(br_agg["Нетто-приход"].sum()))
+            c2.metric("❤️ Расход (все)",       fmt(br_agg["Расход"].sum()))
+            c3.metric("💰 Баланс (все)",        fmt(br_agg["Баланс"].sum()))
             st.divider()
 
-            # Grouped bar chart
-            st.markdown("**Приходы и расходы по филиалам**")
-            fig_br = go.Figure()
-            fig_br.add_trace(go.Bar(
-                name="Приход", x=br_summary["Филиал"], y=br_summary["Приход"],
-                marker_color="#28a745", opacity=0.85,
-            ))
-            fig_br.add_trace(go.Bar(
-                name="Расход", x=br_summary["Филиал"], y=br_summary["Расход"],
-                marker_color="#dc3545", opacity=0.85,
-            ))
-            fig_br.update_layout(
-                barmode="group",
-                xaxis_title="",
-                yaxis_title="Сумма, ₽",
-                legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
-                margin=dict(l=0, r=0, t=30, b=0),
-                height=380,
-                plot_bgcolor="white",
+            if show_branch_chart:
+                st.markdown("**Приход нетто и Расход по филиалам**")
+                fig_br = go.Figure()
+                fig_br.add_trace(go.Bar(
+                    name="Приход (нетто)", x=br_agg["Филиал"], y=br_agg["Нетто-приход"],
+                    marker_color="#28a745", opacity=0.85,
+                ))
+                fig_br.add_trace(go.Bar(
+                    name="Расход", x=br_agg["Филиал"], y=br_agg["Расход"],
+                    marker_color="#dc3545", opacity=0.85,
+                ))
+                fig_br.update_layout(
+                    barmode="group", xaxis_title="", yaxis_title="Сумма, ₽",
+                    legend=dict(orientation="h", y=1.02, x=1, xanchor="right", yanchor="bottom"),
+                    margin=dict(l=0, r=0, t=30, b=0), height=380,
+                )
+                st.plotly_chart(fig_br, use_container_width=True)
+
+            # Таблица с итогом
+            st.markdown("**Таблица по филиалам**")
+            disp_cols = ["Филиал", "Приход (брутто)", "Возвраты", "Нетто-приход", "Расход", "Баланс"]
+            disp_br = br_agg[disp_cols].copy()
+            totals_br = pd.DataFrame([{
+                "Филиал": "ИТОГО",
+                "Приход (брутто)": br_agg["Приход (брутто)"].sum(),
+                "Возвраты":        br_agg["Возвраты"].sum(),
+                "Нетто-приход":    br_agg["Нетто-приход"].sum(),
+                "Расход":          br_agg["Расход"].sum(),
+                "Баланс":          br_agg["Баланс"].sum(),
+            }])
+            disp_br = pd.concat([disp_br, totals_br], ignore_index=True)
+            for col in disp_cols[1:]:
+                disp_br[col] = disp_br[col].apply(fmt)
+            st.dataframe(disp_br, hide_index=True, use_container_width=True)
+
+            # Excel
+            buf3 = io.BytesIO()
+            with pd.ExcelWriter(buf3, engine="openpyxl") as w:
+                br_agg.to_excel(w, sheet_name="Филиалы", index=False)
+            buf3.seek(0)
+            st.download_button(
+                "📥 Скачать Excel (филиалы)",
+                data=buf3,
+                file_name=f"Филиалы_{date_from.strftime('%Y%m%d')}_{date_to.strftime('%Y%m%d')}.xlsx",
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
             )
-            st.plotly_chart(fig_br, use_container_width=True)
 
-            # Таблица
-            display_br = br_summary.copy()
-            for col in ["Приход", "Расход", "Баланс"]:
-                display_br[col] = display_br[col].apply(format_currency)
-            st.dataframe(display_br, use_container_width=True, hide_index=True)
-
-            # Статья × Филиал
-            st.markdown("**Статья ДДС × Филиал (сводная)**")
-            if "article" in df_br.columns:
-                pivot_br = (
+            # Сводная статья × филиал
+            if show_pivot and "article" in df_br.columns:
+                st.markdown("**Статья ДДС × Филиал (сводная)**")
+                pv_br = (
                     df_br[df_br["article"].notna()]
                     .groupby(["article", "branch"])["amount"]
-                    .sum()
-                    .unstack(fill_value=0)
+                    .sum().unstack(fill_value=0)
                 )
-                pivot_br_display = pivot_br.map(lambda x: f"{x:,.0f}".replace(",", " ") if x != 0 else "—")
-                pivot_br_display.index.name = "Статья"
-                st.dataframe(pivot_br_display, use_container_width=True)
+                pv_br["ИТОГО"] = pv_br.sum(axis=1)
+                pv_br.loc["ИТОГО"] = pv_br.sum()
+                pv_br.index.name = "Статья"
+                st.dataframe(pv_br.map(lambda x: fmt(x) if x != 0 else "—"), use_container_width=True)
 
 
 # ===============================================================
@@ -597,153 +587,134 @@ with tab3:
 # ===============================================================
 with tab4:
     if "counterparty" not in df_all.columns or df_all["counterparty"].isna().all():
-        st.info("Нет данных по контрагентам. Проверь COLUMN_MAPPING в config.py.")
+        st.info("Нет данных по контрагентам. Проверь настройки в config.py.")
     else:
         df_cp = df_all[df_all["counterparty"].notna() & (df_all["counterparty"] != "")].copy()
-
         if df_cp.empty:
             st.warning("Нет данных по контрагентам.")
         else:
-            col1, col2 = st.columns([1, 1])
+            if show_cp_charts:
+                c1, c2 = st.columns(2)
+                with c1:
+                    st.markdown("**Топ-10 по приходам**")
+                    top_in = (
+                        df_cp[df_cp["type"] == INCOME_VALUE]
+                        .groupby("counterparty")["amount"].sum()
+                        .nlargest(10).reset_index()
+                        .rename(columns={"counterparty": "Контрагент", "amount": "Сумма"})
+                        .sort_values("Сумма")
+                    )
+                    if not top_in.empty:
+                        fig_in = px.bar(top_in, x="Сумма", y="Контрагент",
+                                        orientation="h", color_discrete_sequence=["#28a745"])
+                        fig_in.update_layout(xaxis_title="", margin=dict(l=0, r=0, t=10, b=0), height=370)
+                        st.plotly_chart(fig_in, use_container_width=True)
 
-            with col1:
-                # Топ-10 по приходам
-                st.markdown("**Топ-10 контрагентов по приходам**")
-                top_income = (
-                    df_cp[df_cp["type"] == INCOME_VALUE]
-                    .groupby("counterparty")["amount"].sum()
-                    .nlargest(10)
-                    .reset_index()
-                    .rename(columns={"counterparty": "Контрагент", "amount": "Сумма"})
-                )
-                if not top_income.empty:
-                    fig_cp_in = px.bar(
-                        top_income.sort_values("Сумма"),
-                        x="Сумма",
-                        y="Контрагент",
-                        orientation="h",
-                        color_discrete_sequence=["#28a745"],
+                with c2:
+                    st.markdown("**Топ-10 по расходам**")
+                    top_ex = (
+                        df_cp[df_cp["type"] == EXPENSE_VALUE]
+                        .groupby("counterparty")["amount"].sum()
+                        .nlargest(10).reset_index()
+                        .rename(columns={"counterparty": "Контрагент", "amount": "Сумма"})
+                        .sort_values("Сумма")
                     )
-                    fig_cp_in.update_layout(
-                        margin=dict(l=0, r=0, t=10, b=0),
-                        height=350,
-                        plot_bgcolor="white",
-                        xaxis_title="",
-                    )
-                    st.plotly_chart(fig_cp_in, use_container_width=True)
-                else:
-                    st.info("Нет данных о приходах по контрагентам.")
+                    if not top_ex.empty:
+                        fig_ex = px.bar(top_ex, x="Сумма", y="Контрагент",
+                                        orientation="h", color_discrete_sequence=["#dc3545"])
+                        fig_ex.update_layout(xaxis_title="", margin=dict(l=0, r=0, t=10, b=0), height=370)
+                        st.plotly_chart(fig_ex, use_container_width=True)
 
-            with col2:
-                # Топ-10 по расходам
-                st.markdown("**Топ-10 контрагентов по расходам**")
-                top_expense = (
-                    df_cp[df_cp["type"] == EXPENSE_VALUE]
-                    .groupby("counterparty")["amount"].sum()
-                    .nlargest(10)
-                    .reset_index()
-                    .rename(columns={"counterparty": "Контрагент", "amount": "Сумма"})
-                )
-                if not top_expense.empty:
-                    fig_cp_ex = px.bar(
-                        top_expense.sort_values("Сумма"),
-                        x="Сумма",
-                        y="Контрагент",
-                        orientation="h",
-                        color_discrete_sequence=["#dc3545"],
-                    )
-                    fig_cp_ex.update_layout(
-                        margin=dict(l=0, r=0, t=10, b=0),
-                        height=350,
-                        plot_bgcolor="white",
-                        xaxis_title="",
-                    )
-                    st.plotly_chart(fig_cp_ex, use_container_width=True)
-                else:
-                    st.info("Нет данных о расходах по контрагентам.")
+            # Сводная таблица контрагент × тип
+            st.markdown("**Детализация по контрагентам (с итогом)**")
+            cp_agg = df_cp.groupby(["counterparty", "type"])["amount"].sum().unstack(fill_value=0).reset_index()
+            cp_agg.columns.name = None
+            for col in [INCOME_VALUE, RETURN_TYPE, EXPENSE_VALUE]:
+                if col not in cp_agg.columns:
+                    cp_agg[col] = 0.0
+            cp_agg = cp_agg.rename(columns={
+                "counterparty": "Контрагент",
+                INCOME_VALUE:   "Приход",
+                RETURN_TYPE:    "Возвраты",
+                EXPENSE_VALUE:  "Расход",
+            })
+            cp_agg["Нетто-приход"] = cp_agg["Приход"] - cp_agg["Возвраты"]
+            cp_agg["Баланс"] = cp_agg["Нетто-приход"] - cp_agg["Расход"]
+            cp_agg = cp_agg.sort_values("Баланс", ascending=False)
 
-            # Детальная таблица
-            st.markdown("**Детализация по контрагентам**")
-            cp_detail = (
-                df_cp.groupby(["counterparty", "type"])["amount"]
-                .sum()
-                .unstack(fill_value=0)
-                .reset_index()
-                .rename(columns={"counterparty": "Контрагент"})
+            num_cols = ["Приход", "Возвраты", "Нетто-приход", "Расход", "Баланс"]
+            totals_cp = pd.DataFrame([{
+                "Контрагент": "ИТОГО",
+                **{c: cp_agg[c].sum() for c in num_cols},
+            }])
+            cp_display = pd.concat([cp_agg, totals_cp], ignore_index=True)
+            for col in num_cols:
+                cp_display[col] = cp_display[col].apply(fmt)
+
+            st.dataframe(
+                cp_display[["Контрагент", "Приход", "Возвраты", "Нетто-приход", "Расход", "Баланс"]],
+                hide_index=True, use_container_width=True,
             )
-            if INCOME_VALUE in cp_detail.columns:
-                cp_detail = cp_detail.rename(columns={INCOME_VALUE: "Приход"})
-            if EXPENSE_VALUE in cp_detail.columns:
-                cp_detail = cp_detail.rename(columns={EXPENSE_VALUE: "Расход"})
 
-            if "Приход" not in cp_detail.columns:
-                cp_detail["Приход"] = 0
-            if "Расход" not in cp_detail.columns:
-                cp_detail["Расход"] = 0
-
-            cp_detail["Баланс"] = cp_detail["Приход"] - cp_detail["Расход"]
-            cp_detail = cp_detail.sort_values("Баланс", ascending=False)
-
-            # Форматируем для отображения
-            for col in ["Приход", "Расход", "Баланс"]:
-                if col in cp_detail.columns:
-                    cp_detail[col] = cp_detail[col].apply(format_currency)
-
-            st.dataframe(cp_detail, use_container_width=True, hide_index=True)
+            # Excel
+            buf4 = io.BytesIO()
+            with pd.ExcelWriter(buf4, engine="openpyxl") as w:
+                cp_agg.to_excel(w, sheet_name="Контрагенты", index=False)
+            buf4.seek(0)
+            st.download_button(
+                "📥 Скачать Excel (контрагенты)",
+                data=buf4,
+                file_name=f"Контрагенты_{date_from.strftime('%Y%m%d')}_{date_to.strftime('%Y%m%d')}.xlsx",
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            )
 
 
 # ===============================================================
 # ВКЛАДКА 5 — ВСЕ ОПЕРАЦИИ
 # ===============================================================
 with tab5:
-    st.markdown(f"**Всего операций: {len(df_all):,}**".replace(",", " "))
+    st.markdown(f"**Всего операций в выборке: {len(df_all):,}**".replace(",", "\u2009"))
 
-    # Подготовка для отображения
-    df_display = df_all.copy()
-
-    # Красивые названия колонок
-    column_labels = {
-        "date": "Дата",
-        "amount": "Сумма",
-        "type": "Тип",
-        "category": "Категория",
-        "article": "Статья",
-        "counterparty": "Контрагент",
-        "comment": "Комментарий",
-        "source_sheet": "Лист",
-        "source_type": "Источник",
+    # Переименовываем для отображения
+    col_labels = {
+        "date": "Дата", "amount": "Сумма", "type": "Тип",
+        "article": "Статья", "counterparty": "Контрагент",
+        "comment": "Комментарий", "wallet": "Кошелёк",
+        "branch": "Филиал", "analytics_dt": "Аналитика Дт",
+        "source_sheet": "Лист", "source_type": "Источник",
     }
-    df_display = df_display.rename(columns={k: v for k, v in column_labels.items() if k in df_display.columns})
+    df_disp = df_all.rename(columns={k: v for k, v in col_labels.items() if k in df_all.columns})
 
-    # Форматируем дату
-    if "Дата" in df_display.columns:
-        df_display["Дата"] = df_display["Дата"].dt.strftime("%d.%m.%Y")
-
-    # Форматируем сумму
-    if "Сумма" in df_display.columns:
-        df_display["Сумма"] = df_display["Сумма"].apply(
-            lambda x: f"{x:,.2f}".replace(",", " ") if pd.notna(x) else ""
+    if "Дата" in df_disp.columns:
+        df_disp["Дата"] = df_disp["Дата"].dt.strftime("%d.%m.%Y")
+    if "Сумма" in df_disp.columns:
+        df_disp["Сумма"] = df_disp["Сумма"].apply(
+            lambda x: f"{x:,.2f}".replace(",", "\u2009") if pd.notna(x) else ""
         )
 
-    # Убираем служебные колонки
-    for col in ["id", "updated_at"]:
-        if col in df_display.columns:
-            df_display = df_display.drop(columns=[col])
+    for drop_col in ["id", "updated_at", "analytics_kt"]:
+        if drop_col in df_disp.columns:
+            df_disp = df_disp.drop(columns=[drop_col])
 
-    st.dataframe(df_display, use_container_width=True, hide_index=True, height=500)
+    st.dataframe(df_disp, use_container_width=True, hide_index=True, height=500)
 
-    # --- Кнопка скачивания Excel ---
+    # Итоговая строка
+    st.markdown(
+        f"**Итого приход:** {fmt(total_income)}  |  "
+        f"**Возвраты:** {fmt(total_returns)}  |  "
+        f"**Итого расход:** {fmt(total_expense)}  |  "
+        f"**Баланс:** {fmt(balance)}"
+    )
+
+    # Excel
     st.markdown("---")
-    if not df_display.empty:
-        buffer = io.BytesIO()
-        with pd.ExcelWriter(buffer, engine="openpyxl") as writer:
-            df_display.to_excel(writer, sheet_name="ДДС", index=False)
-        buffer.seek(0)
-
-        filename = f"DDS_{date_from.strftime('%Y%m%d')}_{date_to.strftime('%Y%m%d')}.xlsx"
-        st.download_button(
-            label="📥 Скачать Excel",
-            data=buffer,
-            file_name=filename,
-            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        )
+    buf5 = io.BytesIO()
+    with pd.ExcelWriter(buf5, engine="openpyxl") as w:
+        df_disp.to_excel(w, sheet_name="Операции", index=False)
+    buf5.seek(0)
+    fn = f"DDS_операции_{date_from.strftime('%Y%m%d')}_{date_to.strftime('%Y%m%d')}.xlsx"
+    st.download_button(
+        label="📥 Скачать Excel (все операции)",
+        data=buf5, file_name=fn,
+        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    )
