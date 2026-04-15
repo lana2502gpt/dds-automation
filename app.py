@@ -92,6 +92,17 @@ def add_totals_row(df: pd.DataFrame, label_col: str, sum_cols: list, label="ИТ
     return pd.concat([df, pd.DataFrame([totals])], ignore_index=True)
 
 
+def assess_trend(delta_pct) -> str:
+    """Оценивает динамику по изменению в процентах. Порог ±5%."""
+    if delta_pct is None or pd.isna(delta_pct):
+        return "—"
+    if delta_pct > 5:
+        return "▲ Рост"
+    if delta_pct < -5:
+        return "▼ Снижение"
+    return "≈ Стабильно"
+
+
 @st.cache_data(ttl=300)
 def cached_load(date_from, date_to, types, articles, counterparties, source_types, branches, wallets):
     return load_transactions(
@@ -208,7 +219,6 @@ with st.sidebar:
     with st.expander("Показать/скрыть блоки"):
         show_bar    = st.checkbox("График по периодам",        value=True)
         show_pie    = st.checkbox("Структура (круговая)",      value=True)
-        show_cum    = st.checkbox("Баланс нарастающим итогом", value=True)
         show_art_chart  = st.checkbox("Диаграмма статей ДДС", value=True)
         show_pivot  = st.checkbox("Сводная статья × месяц",   value=True)
         show_branch_chart = st.checkbox("Диаграмма по филиалам", value=True)
@@ -253,12 +263,13 @@ if df_all.empty:
 # ---------------------------------------------------------------
 # ВКЛАДКИ
 # ---------------------------------------------------------------
-tab1, tab2, tab3, tab4, tab5 = st.tabs([
+tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs([
     "📊 Обзор",
     "📋 Статьи ДДС",
     "🏢 По филиалам",
     "🤝 Контрагенты",
     "📄 Все операции",
+    "🔀 Сравнение периодов",
 ])
 
 
@@ -277,23 +288,20 @@ with tab1:
     net_income = total_income - total_returns
     balance    = net_income - total_expense
 
-    # --- KPI (5 карточек) ---
-    c1, c2, c3, c4, c5 = st.columns(5)
+    # --- KPI (4 карточки) ---
+    c1, c2, c3, c4 = st.columns(4)
     c1.metric("💚 Приход (брутто)",   fmt(total_income))
     c2.metric("🔄 Возвраты",          fmt(total_returns))
     c3.metric("💚 Приход (нетто)",    fmt(net_income))
     c4.metric("❤️ Расход",            fmt(total_expense))
-    c5.metric("💰 Баланс",            fmt(balance),
-              delta=f"{'▲' if balance >= 0 else '▼'} {fmt(abs(balance))}",
-              delta_color="normal" if balance >= 0 else "inverse")
 
     # --- Итоговая строка при фильтрации ---
     if not df_all.empty:
         with st.expander("📊 Итоги по выборке", expanded=True):
             summary_data = {
-                "Показатель": ["Приход (брутто)", "Возвраты", "Приход (нетто)", "Расход", "Баланс", "Операций"],
+                "Показатель": ["Приход (брутто)", "Возвраты", "Приход (нетто)", "Расход", "Операций"],
                 "Значение":   [fmt(total_income), fmt(total_returns), fmt(net_income),
-                               fmt(total_expense), fmt(balance), f"{len(df_all):,}".replace(",", "\u2009")],
+                               fmt(total_expense), f"{len(df_all):,}".replace(",", "\u2009")],
             }
             st.dataframe(pd.DataFrame(summary_data), hide_index=True, use_container_width=False)
 
@@ -360,25 +368,6 @@ with tab1:
                     st.plotly_chart(fig_pie, use_container_width=True)
 
     # --- Баланс нарастающим итогом ---
-    if show_cum and "date" in df_all.columns:
-        st.markdown("**Баланс нарастающим итогом**")
-        df_cum = df_all.copy().sort_values("date")
-        df_cum["signed"] = df_cum.apply(
-            lambda r: r["amount"] if r["type"] == INCOME_VALUE
-                      else (-r["amount"] if r["type"] == RETURN_TYPE else -r["amount"]),
-            axis=1,
-        )
-        df_cum["cumulative"] = df_cum["signed"].cumsum()
-        fig_line = px.line(df_cum, x="date", y="cumulative",
-                           color_discrete_sequence=["#007bff"])
-        fig_line.add_hline(y=0, line_dash="dash", line_color="gray", opacity=0.5)
-        fig_line.update_layout(
-            xaxis_title="", yaxis_title="Накопленный баланс, ₽",
-            margin=dict(l=0, r=0, t=10, b=0), height=280,
-        )
-        fig_line.update_yaxes(tickformat=",.0f")
-        st.plotly_chart(fig_line, use_container_width=True)
-
     # --- Excel всего обзора ---
     buf = io.BytesIO()
     with pd.ExcelWriter(buf, engine="openpyxl") as w:
@@ -718,3 +707,271 @@ with tab5:
         data=buf5, file_name=fn,
         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
     )
+
+
+# ===============================================================
+# ВКЛАДКА 6 — СРАВНЕНИЕ ПЕРИОДОВ
+# ===============================================================
+with tab6:
+    st.markdown("### Сравнение расходов по статьям ДДС между двумя периодами")
+
+    # --- Выбор периодов ---
+    today_cp      = date.today()
+    first_this_cp = today_cp.replace(day=1)
+    last_prev_cp  = first_this_cp - timedelta(days=1)
+    first_prev_cp = last_prev_cp.replace(day=1)
+
+    col_pa, col_pb = st.columns(2)
+    with col_pa:
+        st.markdown("#### 🔵 Период А (база)")
+        cp_a1, cp_a2 = st.columns(2)
+        period_a_from = cp_a1.date_input("Начало А", value=first_prev_cp, key="cmp_a_from")
+        period_a_to   = cp_a2.date_input("Конец А",  value=last_prev_cp,  key="cmp_a_to")
+    with col_pb:
+        st.markdown("#### 🟠 Период Б (сравнение)")
+        cp_b1, cp_b2 = st.columns(2)
+        period_b_from = cp_b1.date_input("Начало Б", value=first_this_cp, key="cmp_b_from")
+        period_b_to   = cp_b2.date_input("Конец Б",  value=today_cp,      key="cmp_b_to")
+
+    # --- Дополнительные фильтры ---
+    with st.expander("🔍 Дополнительные фильтры"):
+        cmp_articles = st.multiselect(
+            "Статьи ДДС", get_unique_values("article"),
+            default=[], placeholder="Все статьи", key="cmp_articles",
+        )
+        cmp_sources = st.multiselect(
+            "Источник", [SOURCE_TYPE_CASH, SOURCE_TYPE_BANK],
+            default=[], placeholder="Все источники", key="cmp_sources",
+        )
+
+    # --- Загрузка данных за оба периода ---
+    df_cmp_a = cached_load(
+        date_from=str(period_a_from), date_to=str(period_a_to),
+        types=(), articles=tuple(cmp_articles), counterparties=(),
+        source_types=tuple(cmp_sources), branches=(), wallets=(),
+    )
+    df_cmp_b = cached_load(
+        date_from=str(period_b_from), date_to=str(period_b_to),
+        types=(), articles=tuple(cmp_articles), counterparties=(),
+        source_types=tuple(cmp_sources), branches=(), wallets=(),
+    )
+
+    if df_cmp_a.empty and df_cmp_b.empty:
+        st.warning("Нет данных ни за один из периодов. Измени даты или загрузи данные.")
+    else:
+        # --- Агрегация расходов и выручки ---
+        def _exp_by_article(df):
+            if df.empty or "type" not in df.columns:
+                return pd.Series(dtype=float)
+            return df[df["type"] == EXPENSE_VALUE].groupby("article")["amount"].sum()
+
+        def _net_rev(df):
+            if df.empty or "type" not in df.columns:
+                return 0.0
+            inc = float(df[df["type"] == INCOME_VALUE]["amount"].sum())
+            ret = float(df[df["type"] == RETURN_TYPE]["amount"].sum())
+            return inc - ret
+
+        exp_a = _exp_by_article(df_cmp_a)
+        exp_b = _exp_by_article(df_cmp_b)
+        rev_a = _net_rev(df_cmp_a)
+        rev_b = _net_rev(df_cmp_b)
+
+        # --- Таблица сравнения ---
+        cmp_df = pd.DataFrame({"А": exp_a, "Б": exp_b}).fillna(0)
+        cmp_df.index.name = "Статья"
+        cmp_df = cmp_df.reset_index()
+
+        cmp_df["Δ ₽"]         = cmp_df["Б"] - cmp_df["А"]
+        cmp_df["Δ %"]          = (
+            (cmp_df["Б"] - cmp_df["А"]) / cmp_df["А"].replace(0, float("nan")) * 100
+        ).round(1)
+        cmp_df["% выручки А"] = (
+            cmp_df["А"].div(rev_a).mul(100).round(1) if rev_a > 0
+            else float("nan")
+        )
+        cmp_df["% выручки Б"] = (
+            cmp_df["Б"].div(rev_b).mul(100).round(1) if rev_b > 0
+            else float("nan")
+        )
+        cmp_df["Динамика"]    = cmp_df["Δ %"].apply(assess_trend)
+        cmp_df = cmp_df.sort_values("Δ ₽", ascending=False).reset_index(drop=True)
+
+        total_exp_a = cmp_df["А"].sum()
+        total_exp_b = cmp_df["Б"].sum()
+        delta_rub   = total_exp_b - total_exp_a
+        delta_pct_total = (delta_rub / total_exp_a * 100) if total_exp_a > 0 else float("nan")
+
+        # --- KPI-карточки ---
+        k1, k2, k3, k4 = st.columns(4)
+        k1.metric("🔵 Расходы А (база)", fmt(total_exp_a))
+        k2.metric("🟠 Расходы Б (сравн.)", fmt(total_exp_b))
+        k3.metric("📈 Δ в рублях", fmt(delta_rub))
+        k4.metric(
+            "📊 Δ в %",
+            f"{delta_pct_total:+.1f}%" if not pd.isna(delta_pct_total) else "—"
+        )
+        st.divider()
+
+        # --- График: топ-15 по расходам периода А ---
+        lbl_a = f"Период А ({period_a_from.strftime('%d.%m.%Y')}–{period_a_to.strftime('%d.%m.%Y')})"
+        lbl_b = f"Период Б ({period_b_from.strftime('%d.%m.%Y')}–{period_b_to.strftime('%d.%m.%Y')})"
+
+        top15 = cmp_df.nlargest(15, "А").sort_values("А")
+        if not top15.empty:
+            st.markdown("**Топ-15 статей расходов: сравнение периодов**")
+            fig_cmp = go.Figure()
+            fig_cmp.add_trace(go.Bar(
+                name=lbl_a, y=top15["Статья"], x=top15["А"],
+                orientation="h", marker_color="#6c757d", opacity=0.85,
+            ))
+            fig_cmp.add_trace(go.Bar(
+                name=lbl_b, y=top15["Статья"], x=top15["Б"],
+                orientation="h", marker_color="#fd7e14", opacity=0.85,
+            ))
+            fig_cmp.update_layout(
+                barmode="group", xaxis_title="Сумма, ₽", yaxis_title="",
+                legend=dict(orientation="h", y=1.02, x=1, xanchor="right", yanchor="bottom"),
+                margin=dict(l=0, r=0, t=30, b=0),
+                height=max(420, len(top15) * 52),
+            )
+            fig_cmp.update_xaxes(tickformat=",.0f")
+            st.plotly_chart(fig_cmp, use_container_width=True)
+
+        # --- Отображаемая таблица (строки с форматированием) ---
+        st.markdown("**Детальная таблица по статьям**")
+        disp_cmp = cmp_df.copy()
+        disp_cmp["А"]            = disp_cmp["А"].apply(fmt)
+        disp_cmp["Б"]            = disp_cmp["Б"].apply(fmt)
+        disp_cmp["Δ ₽"]          = disp_cmp["Δ ₽"].apply(fmt)
+        disp_cmp["Δ %"]          = disp_cmp["Δ %"].apply(
+            lambda x: f"{x:+.1f}%" if not pd.isna(x) else "—"
+        )
+        disp_cmp["% выручки А"]  = disp_cmp["% выручки А"].apply(
+            lambda x: f"{x:.1f}%" if isinstance(x, float) and not pd.isna(x) else "—"
+        )
+        disp_cmp["% выручки Б"]  = disp_cmp["% выручки Б"].apply(
+            lambda x: f"{x:.1f}%" if isinstance(x, float) and not pd.isna(x) else "—"
+        )
+        disp_cmp = disp_cmp.rename(columns={"А": lbl_a + ", ₽", "Б": lbl_b + ", ₽"})
+
+        # Строка ИТОГО
+        totals_disp = {
+            "Статья":             "ИТОГО",
+            lbl_a + ", ₽":       fmt(total_exp_a),
+            lbl_b + ", ₽":       fmt(total_exp_b),
+            "Δ ₽":               fmt(delta_rub),
+            "Δ %":               f"{delta_pct_total:+.1f}%" if not pd.isna(delta_pct_total) else "—",
+            "% выручки А":       f"{total_exp_a/rev_a*100:.1f}%" if rev_a > 0 else "—",
+            "% выручки Б":       f"{total_exp_b/rev_b*100:.1f}%" if rev_b > 0 else "—",
+            "Динамика":          assess_trend(delta_pct_total),
+        }
+        disp_cmp = pd.concat([disp_cmp, pd.DataFrame([totals_disp])], ignore_index=True)
+        st.dataframe(disp_cmp, hide_index=True, use_container_width=True)
+
+        # --- Excel-выгрузка ---
+        from openpyxl.styles import PatternFill, Font, Alignment
+        from openpyxl.formatting.rule import CellIsRule
+        from openpyxl.chart import BarChart, Reference
+
+        lbl_a_short = f"{period_a_from.strftime('%d.%m.%Y')}–{period_a_to.strftime('%d.%m.%Y')}"
+        lbl_b_short = f"{period_b_from.strftime('%d.%m.%Y')}–{period_b_to.strftime('%d.%m.%Y')}"
+
+        # Числовые данные для Excel (без форматирования строк)
+        excel_cmp = cmp_df.copy()
+        col_a_xl = f"Период А ({lbl_a_short}), ₽"
+        col_b_xl = f"Период Б ({lbl_b_short}), ₽"
+        excel_cmp = excel_cmp.rename(columns={"А": col_a_xl, "Б": col_b_xl})
+
+        totals_xl = {
+            "Статья":     "ИТОГО",
+            col_a_xl:     total_exp_a,
+            col_b_xl:     total_exp_b,
+            "Δ ₽":        delta_rub,
+            "Δ %":        delta_pct_total if not pd.isna(delta_pct_total) else None,
+            "% выручки А": (total_exp_a / rev_a * 100) if rev_a > 0 else None,
+            "% выручки Б": (total_exp_b / rev_b * 100) if rev_b > 0 else None,
+            "Динамика":   assess_trend(delta_pct_total),
+        }
+        excel_cmp = pd.concat([excel_cmp, pd.DataFrame([totals_xl])], ignore_index=True)
+        n_data_rows = len(excel_cmp)
+
+        buf6 = io.BytesIO()
+        with pd.ExcelWriter(buf6, engine="openpyxl") as writer:
+            # Лист 1: таблица сравнения
+            excel_cmp.to_excel(writer, sheet_name="Сравнение", index=False)
+            ws_s = writer.sheets["Сравнение"]
+
+            # Ширина столбцов
+            ws_s.column_dimensions["A"].width = 38
+            for col_letter in ["B", "C", "D", "E", "F", "G", "H"]:
+                ws_s.column_dimensions[col_letter].width = 22
+
+            # Форматирование заголовка
+            hdr_fill = PatternFill(start_color="2C3E50", end_color="2C3E50", fill_type="solid")
+            hdr_font = Font(color="FFFFFF", bold=True)
+            for cell in ws_s[1]:
+                cell.fill = hdr_fill
+                cell.font = hdr_font
+                cell.alignment = Alignment(horizontal="center", wrap_text=True)
+
+            # Числовой формат: деньги (столбцы B, C, D)
+            for row in ws_s.iter_rows(min_row=2, max_row=n_data_rows + 1, min_col=2, max_col=4):
+                for cell in row:
+                    if isinstance(cell.value, (int, float)) and cell.value is not None:
+                        cell.number_format = "#,##0"
+
+            # Числовой формат: проценты (столбцы E, F, G)
+            for row in ws_s.iter_rows(min_row=2, max_row=n_data_rows + 1, min_col=5, max_col=7):
+                for cell in row:
+                    if isinstance(cell.value, (int, float)) and cell.value is not None:
+                        cell.number_format = '0.0"%"'
+
+            # Условное форматирование столбца «Δ %» (колонка E)
+            red_fill    = PatternFill(start_color="FFCCCC", end_color="FFCCCC", fill_type="solid")
+            green_fill  = PatternFill(start_color="CCFFCC", end_color="CCFFCC", fill_type="solid")
+            yellow_fill = PatternFill(start_color="FFFFCC", end_color="FFFFCC", fill_type="solid")
+            delta_range = f"E2:E{n_data_rows + 1}"
+            ws_s.conditional_formatting.add(
+                delta_range, CellIsRule(operator="greaterThan", formula=["5"],       fill=red_fill))
+            ws_s.conditional_formatting.add(
+                delta_range, CellIsRule(operator="lessThan",    formula=["-5"],      fill=green_fill))
+            ws_s.conditional_formatting.add(
+                delta_range, CellIsRule(operator="between",     formula=["-5", "5"], fill=yellow_fill))
+
+            # Жирная строка ИТОГО
+            for cell in ws_s[n_data_rows + 1]:
+                cell.font = Font(bold=True)
+
+            # Лист 2: данные для графика + встроенный BarChart
+            chart_data = top15[["Статья", "А", "Б"]].copy().rename(
+                columns={"А": lbl_a_short, "Б": lbl_b_short}
+            )
+            chart_data.to_excel(writer, sheet_name="График", index=False)
+            ws_g = writer.sheets["График"]
+            ws_g.column_dimensions["A"].width = 35
+
+            n_chart_rows = len(chart_data)
+            chart = BarChart()
+            chart.type      = "bar"
+            chart.grouping  = "clustered"
+            chart.title     = f"Расходы по статьям: {lbl_a_short} vs {lbl_b_short}"
+            chart.style     = 10
+            chart.x_axis.title = "Сумма, ₽"
+            chart.y_axis.title = "Статья"
+
+            data_ref = Reference(ws_g, min_col=2, max_col=3, min_row=1, max_row=n_chart_rows + 1)
+            cats_ref = Reference(ws_g, min_col=1, min_row=2, max_row=n_chart_rows + 1)
+            chart.add_data(data_ref, titles_from_data=True)
+            chart.set_categories(cats_ref)
+            chart.width  = 26
+            chart.height = 18
+            ws_g.add_chart(chart, "E2")
+
+        buf6.seek(0)
+        fn6 = f"Сравнение_{period_a_from.strftime('%Y%m%d')}_{period_b_to.strftime('%Y%m%d')}.xlsx"
+        st.download_button(
+            "📥 Скачать Excel (сравнение периодов)",
+            data=buf6, file_name=fn6,
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        )

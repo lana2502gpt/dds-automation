@@ -34,6 +34,7 @@ from config import (
     EXPENSE_VALUE,
     RETURN_TYPE,
     RETURN_ARTICLE_PATTERNS,
+    EXPENSE_RETURN_ARTICLES,
     MIN_COLUMNS,
 )
 from database import init_db, save_transactions
@@ -236,6 +237,15 @@ def load_sheet(
                 & (new_df["type"] == INCOME_VALUE)
             )
             new_df.loc[return_mask, "type"] = RETURN_TYPE
+
+        # Расходные статьи, которые должны отражаться как Возврат
+        if "article" in new_df.columns and EXPENSE_RETURN_ARTICLES:
+            normalized_articles = [a.strip().lower() for a in EXPENSE_RETURN_ARTICLES]
+            expense_return_mask = (
+                new_df["article"].str.strip().str.lower().isin(normalized_articles)
+                & (new_df["type"] == EXPENSE_VALUE)
+            )
+            new_df.loc[expense_return_mask, "type"] = RETURN_TYPE
 
         # Убираем строки без даты
         before = len(new_df)
