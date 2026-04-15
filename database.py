@@ -52,17 +52,19 @@ def init_db():
     conn = get_connection()
     cursor = conn.cursor()
 
-    # Таблица с транзакциями (все операции из 6 листов Google Sheets)
+    # Таблица с транзакциями (все операции из всех листов Google Sheets)
     cursor.execute("""
         CREATE TABLE IF NOT EXISTS transactions (
             id             INTEGER PRIMARY KEY AUTOINCREMENT,
             date           DATE,
             amount         REAL,
-            type           TEXT,          -- Приход / Расход
-            category       TEXT,
+            type           TEXT,          -- Приход / Расход (из знака суммы)
             article        TEXT,          -- Статья ДДС
             counterparty   TEXT,          -- Контрагент
-            comment        TEXT,
+            comment        TEXT,          -- Примечание / назначение платежа
+            wallet         TEXT,          -- Кошелек (только для наличных листов)
+            branch         TEXT,          -- Филиал (только для наличных листов)
+            analytics_dt   TEXT,          -- Аналитика Дт (только для банковских листов)
             source_sheet   TEXT,          -- Название листа-источника
             source_type    TEXT,          -- Наличные / Расчётный счёт
             updated_at     TIMESTAMP DEFAULT CURRENT_TIMESTAMP
@@ -106,20 +108,18 @@ def save_transactions(df: pd.DataFrame):
         # Подготавливаем данные для вставки
         now = datetime.now().isoformat()
 
-        # Маппинг колонок DataFrame → колонки таблицы БД
-        db_columns = ["date", "amount", "type", "category", "article",
-                       "counterparty", "comment", "source_sheet", "source_type"]
-
         rows = []
         for _, row in df.iterrows():
             rows.append((
                 _safe_get(row, "date"),
                 _safe_float(row, "amount"),
                 _safe_get(row, "type"),
-                _safe_get(row, "category"),
                 _safe_get(row, "article"),
                 _safe_get(row, "counterparty"),
                 _safe_get(row, "comment"),
+                _safe_get(row, "wallet"),
+                _safe_get(row, "branch"),
+                _safe_get(row, "analytics_dt"),
                 _safe_get(row, "source_sheet"),
                 _safe_get(row, "source_type"),
                 now,
@@ -127,9 +127,10 @@ def save_transactions(df: pd.DataFrame):
 
         cursor.executemany("""
             INSERT INTO transactions
-                (date, amount, type, category, article, counterparty,
-                 comment, source_sheet, source_type, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                (date, amount, type, article, counterparty, comment,
+                 wallet, branch, analytics_dt,
+                 source_sheet, source_type, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """, rows)
 
         # Сохраняем время обновления
@@ -153,10 +154,11 @@ def load_transactions(
     date_from=None,
     date_to=None,
     types=None,
-    categories=None,
     articles=None,
     counterparties=None,
     source_types=None,
+    branches=None,
+    wallets=None,
 ) -> pd.DataFrame:
     """
     Загружает транзакции из базы данных с опциональной фильтрацией.
@@ -165,10 +167,11 @@ def load_transactions(
         date_from: начальная дата (str "YYYY-MM-DD" или None)
         date_to: конечная дата (str "YYYY-MM-DD" или None)
         types: список типов ["Приход", "Расход"] или None (все)
-        categories: список категорий или None (все)
-        articles: список статей или None (все)
+        articles: список статей ДДС или None (все)
         counterparties: список контрагентов или None (все)
         source_types: список источников ["Наличные", "Расчётный счёт"] или None
+        branches: список филиалов или None (все)
+        wallets: список кошельков или None (все)
 
     Возвращает:
         pandas DataFrame с данными
@@ -195,11 +198,6 @@ def load_transactions(
         query += f" AND type IN ({placeholders})"
         params.extend(types)
 
-    if categories:
-        placeholders = ",".join(["?" for _ in categories])
-        query += f" AND category IN ({placeholders})"
-        params.extend(categories)
-
     if articles:
         placeholders = ",".join(["?" for _ in articles])
         query += f" AND article IN ({placeholders})"
@@ -215,12 +213,21 @@ def load_transactions(
         query += f" AND source_type IN ({placeholders})"
         params.extend(source_types)
 
+    if branches:
+        placeholders = ",".join(["?" for _ in branches])
+        query += f" AND branch IN ({placeholders})"
+        params.extend(branches)
+
+    if wallets:
+        placeholders = ",".join(["?" for _ in wallets])
+        query += f" AND wallet IN ({placeholders})"
+        params.extend(wallets)
+
     query += " ORDER BY date"
 
     df = pd.read_sql_query(query, conn, params=params)
     conn.close()
 
-    # Приводим типы данных
     if not df.empty:
         df["date"] = pd.to_datetime(df["date"], errors="coerce")
         df["amount"] = pd.to_numeric(df["amount"], errors="coerce").fillna(0)
@@ -267,7 +274,7 @@ def get_unique_values(column: str) -> list:
     if not os.path.exists(DATABASE_PATH):
         return []
 
-    valid_columns = {"type", "category", "article", "counterparty", "source_type", "source_sheet"}
+    valid_columns = {"type", "article", "counterparty", "wallet", "branch", "source_type", "source_sheet"}
     if column not in valid_columns:
         return []
 

@@ -1,16 +1,13 @@
 """
 data_loader.py — Загрузка данных из Google Sheets
 
-Этот модуль:
-1. Подключается к Google Sheets через Service Account (credentials.json)
-2. Читает все 6 листов с движением денег
-3. Объединяет их в одну таблицу
-4. Сохраняет в локальную базу данных SQLite
+Особенности структуры таблицы:
+- Листы "Журнал ...": заголовок в строке 2, строка 1 — служебная
+- Листы "1С ...": заголовок в строке 1
+- Тип операции (Приход/Расход) определяется знаком суммы во всех листах
 
 Запуск напрямую:
     python data_loader.py
-
-Или используй кнопку в дашборде.
 """
 
 import os
@@ -25,15 +22,20 @@ from config import (
     CREDENTIALS_PATH,
     CASH_SHEETS,
     BANK_SHEETS,
-    COLUMN_MAPPING,
+    CASH_COLUMN_MAPPING,
+    CASH_COLUMN_ALIASES,
+    BANK_COLUMN_MAPPING,
+    BANK_COLUMN_ALIASES,
+    CASH_HEADER_ROW,
+    BANK_HEADER_ROW,
     SOURCE_TYPE_CASH,
     SOURCE_TYPE_BANK,
-    HEADER_ROW,
+    INCOME_VALUE,
+    EXPENSE_VALUE,
     MIN_COLUMNS,
 )
 from database import init_db, save_transactions
 
-# Настройка логов
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(message)s",
@@ -41,7 +43,6 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
-# Права доступа к Google API (только чтение)
 SCOPES = [
     "https://www.googleapis.com/auth/spreadsheets.readonly",
     "https://www.googleapis.com/auth/drive.readonly",
@@ -49,16 +50,7 @@ SCOPES = [
 
 
 def connect_to_sheets() -> gspread.Spreadsheet:
-    """
-    Подключается к Google Sheets и возвращает объект таблицы.
-
-    Возвращает:
-        gspread.Spreadsheet — объект таблицы для чтения листов
-
-    Вызывает:
-        FileNotFoundError — если credentials.json не найден
-        Exception — если нет доступа к таблице
-    """
+    """Подключается к Google Sheets и возвращает объект таблицы."""
     if not os.path.exists(CREDENTIALS_PATH):
         raise FileNotFoundError(
             f"Файл с ключом не найден: {CREDENTIALS_PATH}\n"
@@ -79,104 +71,166 @@ def connect_to_sheets() -> gspread.Spreadsheet:
             f"Таблица не найдена (ID: {SPREADSHEET_ID})\n"
             "Проверь:\n"
             "1. SPREADSHEET_ID в config.py — правильный?\n"
-            "2. Email из credentials.json добавлен в доступ к таблице?\n"
-            "   (Смотри CLAUDE.md → Настройка Google API → шаг 5)"
+            "2. Email из credentials.json добавлен в доступ к таблице?"
         )
     except gspread.exceptions.APIError as e:
         if "403" in str(e):
             raise Exception(
                 "Нет доступа к таблице (ошибка 403).\n"
-                "Проверь:\n"
-                "1. Включены ли Google Sheets API и Google Drive API?\n"
-                "2. Email из credentials.json добавлен в доступ к таблице?\n"
-                "   (Смотри CLAUDE.md → Настройка Google API)"
+                "Проверь: включены ли Google Sheets API и Google Drive API?"
             )
         raise
+
+
+def _resolve_columns(headers: list, column_mapping: dict, aliases: dict) -> dict:
+    """
+    Сопоставляет заголовки листа с нужными именами полей.
+
+    Сначала пробует точное совпадение из column_mapping,
+    затем альтернативные варианты из aliases.
+    Регистр и лишние пробелы игнорируются.
+
+    Возвращает словарь: {индекс_столбца: имя_поля}
+    """
+    # Нормализуем заголовки для сравнения
+    normalized = {i: h.strip().replace("\n", " ").replace("  ", " ") for i, h in enumerate(headers)}
+
+    result = {}  # {col_index: field_name}
+
+    # Объединяем основной маппинг и алиасы
+    combined_mapping = {**column_mapping, **aliases}
+
+    for col_idx, header in normalized.items():
+        # Точное совпадение
+        if header in combined_mapping:
+            field = combined_mapping[header]
+            if field not in result.values():  # не дублируем поля
+                result[col_idx] = field
+            continue
+
+        # Нечувствительное к регистру совпадение
+        header_lower = header.lower()
+        for pattern, field in combined_mapping.items():
+            if pattern.lower() == header_lower and field not in result.values():
+                result[col_idx] = field
+                break
+
+    # Логируем найденные и пропущенные поля
+    found_fields = set(result.values())
+    for field in set(column_mapping.values()):
+        if field not in found_fields and field not in ("analytics_dt",):  # необязательные
+            logger.warning(f"  Поле '{field}' не найдено в заголовках листа.")
+
+    return result
 
 
 def load_sheet(
     spreadsheet: gspread.Spreadsheet,
     sheet_name: str,
     source_type: str,
+    header_row: int,
+    column_mapping: dict,
+    column_aliases: dict,
 ) -> pd.DataFrame:
     """
     Читает один лист Google Таблицы и возвращает DataFrame.
 
     Параметры:
-        spreadsheet: объект таблицы от connect_to_sheets()
-        sheet_name: название листа (как в config.py)
+        spreadsheet: объект таблицы
+        sheet_name: название листа
         source_type: "Наличные" или "Расчётный счёт"
-
-    Возвращает:
-        pandas DataFrame или пустой DataFrame если лист не найден/пустой
+        header_row: номер строки с заголовками (1-based)
+        column_mapping: основное соответствие столбцов
+        column_aliases: дополнительные варианты названий
     """
     try:
-        logger.info(f"  Читаю лист: '{sheet_name}'...")
+        logger.info(f"  Читаю лист: '{sheet_name}' (заголовок в строке {header_row})...")
         worksheet = spreadsheet.worksheet(sheet_name)
         all_values = worksheet.get_all_values()
 
-        if len(all_values) < HEADER_ROW + 1:
-            logger.warning(f"  Лист '{sheet_name}' пустой или содержит только заголовок.")
+        if len(all_values) < header_row:
+            logger.warning(f"  Лист '{sheet_name}' слишком короткий или пустой.")
             return pd.DataFrame()
 
-        # Первая строка — заголовки, остальные — данные
-        headers = all_values[HEADER_ROW - 1]
-        data_rows = all_values[HEADER_ROW:]
+        # Заголовки и данные
+        headers = all_values[header_row - 1]
+        data_rows = all_values[header_row:]  # всё после строки с заголовком
+
+        if not data_rows:
+            logger.warning(f"  Лист '{sheet_name}': нет данных после заголовка.")
+            return pd.DataFrame()
 
         # Убираем полностью пустые строки
         data_rows = [row for row in data_rows if any(cell.strip() for cell in row)]
-
         if not data_rows:
-            logger.warning(f"  Лист '{sheet_name}': данных нет.")
             return pd.DataFrame()
 
         # Создаём DataFrame
+        # Выравниваем длину строк под количество заголовков
+        n_cols = len(headers)
+        data_rows = [row[:n_cols] + [""] * max(0, n_cols - len(row)) for row in data_rows]
         df = pd.DataFrame(data_rows, columns=headers)
 
-        # Переименовываем колонки согласно COLUMN_MAPPING
-        rename_map = {}
-        for orig_name, new_name in COLUMN_MAPPING.items():
-            if orig_name in df.columns:
-                rename_map[orig_name] = new_name
-            else:
-                logger.warning(
-                    f"  Лист '{sheet_name}': столбец '{orig_name}' не найден. "
-                    f"Проверь COLUMN_MAPPING в config.py"
-                )
+        # Определяем соответствие столбцов
+        col_map = _resolve_columns(headers, column_mapping, column_aliases)
 
-        df = df.rename(columns=rename_map)
+        if not col_map:
+            logger.error(
+                f"  Лист '{sheet_name}': не удалось сопоставить ни одного столбца!\n"
+                f"  Заголовки в таблице: {headers[:10]}\n"
+                f"  Проверь CASH_COLUMN_MAPPING / BANK_COLUMN_MAPPING в config.py"
+            )
+            return pd.DataFrame()
 
-        # Добавляем служебные колонки
-        df["source_sheet"] = sheet_name
-        df["source_type"] = source_type
+        # Строим новый DataFrame только с нужными столбцами
+        new_df = pd.DataFrame()
+        for col_idx, field_name in col_map.items():
+            if col_idx < len(df.columns):
+                new_df[field_name] = df.iloc[:, col_idx]
 
-        # Обрабатываем даты
-        if "date" in df.columns:
-            df["date"] = df["date"].apply(_parse_date)
+        # Служебные колонки
+        new_df["source_sheet"] = sheet_name
+        new_df["source_type"] = source_type
 
-        # Обрабатываем суммы
-        if "amount" in df.columns:
-            df["amount"] = df["amount"].apply(_parse_amount)
+        # --- Обработка дат ---
+        if "date" in new_df.columns:
+            new_df["date"] = new_df["date"].apply(_parse_date)
 
-        # Убираем строки без даты и суммы
-        before_count = len(df)
-        df = df.dropna(subset=["date"] if "date" in df.columns else [])
-        after_count = len(df)
+        # --- Обработка сумм и определение типа операции ---
+        if "amount" in new_df.columns:
+            new_df["amount_raw"] = new_df["amount"].apply(_parse_amount)
 
-        if before_count != after_count:
-            logger.info(f"  Убрано {before_count - after_count} строк без даты.")
+            # Тип определяется знаком суммы
+            new_df["type"] = new_df["amount_raw"].apply(
+                lambda x: INCOME_VALUE if (x is not None and x >= 0) else EXPENSE_VALUE
+            )
+            # Сохраняем абсолютное значение суммы
+            new_df["amount"] = new_df["amount_raw"].apply(
+                lambda x: abs(x) if x is not None else None
+            )
+            new_df = new_df.drop(columns=["amount_raw"])
+        else:
+            new_df["type"] = None
 
-        # Убираем строки с количеством непустых значений меньше минимума
-        df = df[df.apply(lambda row: row.astype(str).str.strip().str.len().gt(0).sum() >= MIN_COLUMNS, axis=1)]
+        # Убираем строки без даты
+        before = len(new_df)
+        if "date" in new_df.columns:
+            new_df = new_df[new_df["date"].notna()]
+        after = len(new_df)
+        if before != after:
+            logger.info(f"  Пропущено {before - after} строк без даты.")
 
-        logger.info(f"  Лист '{sheet_name}': загружено {len(df)} строк.")
-        return df
+        # Убираем строки с нулевой суммой (часто это итоговые/служебные строки)
+        if "amount" in new_df.columns:
+            new_df = new_df[new_df["amount"].notna() & (new_df["amount"] != 0)]
+
+        logger.info(f"  Лист '{sheet_name}': загружено {len(new_df)} строк.")
+        return new_df
 
     except gspread.WorksheetNotFound:
         logger.error(
-            f"  Лист '{sheet_name}' не найден в таблице!\n"
-            f"  Проверь название в config.py (CASH_SHEETS или BANK_SHEETS).\n"
-            f"  Нужно указать точное название как на вкладке в Google Таблице."
+            f"  Лист '{sheet_name}' не найден!\n"
+            f"  Проверь название в config.py (должно совпадать с вкладкой таблицы)."
         )
         return pd.DataFrame()
     except Exception as e:
@@ -185,24 +239,31 @@ def load_sheet(
 
 
 def load_all_transactions() -> pd.DataFrame:
-    """
-    Читает все 6 листов из Google Sheets и объединяет в один DataFrame.
-
-    Возвращает:
-        pandas DataFrame со всеми транзакциями
-    """
+    """Читает все листы и объединяет в один DataFrame."""
     spreadsheet = connect_to_sheets()
     all_dfs = []
 
-    logger.info("Загрузка листов с НАЛИЧНЫМИ...")
+    logger.info("Загрузка листов НАЛИЧНЫХ (журналы)...")
     for sheet_name in CASH_SHEETS:
-        df = load_sheet(spreadsheet, sheet_name, SOURCE_TYPE_CASH)
+        df = load_sheet(
+            spreadsheet, sheet_name,
+            source_type=SOURCE_TYPE_CASH,
+            header_row=CASH_HEADER_ROW,
+            column_mapping=CASH_COLUMN_MAPPING,
+            column_aliases=CASH_COLUMN_ALIASES,
+        )
         if not df.empty:
             all_dfs.append(df)
 
-    logger.info("Загрузка листов с РАСЧЁТНЫМИ СЧЕТАМИ...")
+    logger.info("Загрузка листов БАНКОВСКИХ СЧЕТОВ (1С)...")
     for sheet_name in BANK_SHEETS:
-        df = load_sheet(spreadsheet, sheet_name, SOURCE_TYPE_BANK)
+        df = load_sheet(
+            spreadsheet, sheet_name,
+            source_type=SOURCE_TYPE_BANK,
+            header_row=BANK_HEADER_ROW,
+            column_mapping=BANK_COLUMN_MAPPING,
+            column_aliases=BANK_COLUMN_ALIASES,
+        )
         if not df.empty:
             all_dfs.append(df)
 
@@ -210,21 +271,15 @@ def load_all_transactions() -> pd.DataFrame:
         logger.error("Не удалось загрузить данные ни с одного листа.")
         return pd.DataFrame()
 
-    # Объединяем все листы
     combined = pd.concat(all_dfs, ignore_index=True)
     logger.info(f"Всего загружено: {len(combined)} транзакций из {len(all_dfs)} листов.")
-
     return combined
 
 
 def run_full_update() -> dict:
     """
-    Полная синхронизация данных:
-    1. Загружает все транзакции из Google Sheets
-    2. Сохраняет в базу данных SQLite
-
-    Возвращает:
-        dict с результатами: {"success": bool, "count": int, "message": str}
+    Полная синхронизация: загружает из Google Sheets, сохраняет в SQLite.
+    Возвращает {"success": bool, "count": int, "message": str}
     """
     logger.info("=" * 50)
     logger.info("НАЧАЛО ОБНОВЛЕНИЯ ДАННЫХ")
@@ -242,7 +297,7 @@ def run_full_update() -> dict:
                 "message": (
                     "Не удалось загрузить данные. Проверь:\n"
                     "1. Правильные ли названия листов в config.py?\n"
-                    "2. Есть ли данные в таблице?\n"
+                    "2. Правильные ли названия столбцов в COLUMN_MAPPING?\n"
                     "3. Файл credentials.json на месте?"
                 ),
             }
@@ -251,7 +306,6 @@ def run_full_update() -> dict:
         elapsed = (datetime.now() - start_time).seconds
         message = f"Загружено {len(df)} транзакций за {elapsed} сек."
         logger.info(message)
-        logger.info("=" * 50)
 
         return {"success": True, "count": len(df), "message": message}
 
@@ -267,26 +321,21 @@ def run_full_update() -> dict:
 # Вспомогательные функции
 # ---------------------------------------------------------------
 
-def _parse_date(value) -> pd.Timestamp | None:
-    """
-    Парсит дату из строки. Поддерживает форматы:
-    - DD.MM.YYYY (01.01.2024)
-    - YYYY-MM-DD (2024-01-01)
-    - DD/MM/YYYY (01/01/2024)
-    """
+def _parse_date(value) -> "pd.Timestamp | None":
+    """Парсит дату в различных форматах: DD.MM.YYYY, YYYY-MM-DD и др."""
     if not value or str(value).strip() == "":
         return None
 
     value = str(value).strip()
 
-    # Форматы для попытки парсинга
     date_formats = [
-        "%d.%m.%Y",    # 01.01.2024
-        "%d.%m.%y",    # 01.01.24
-        "%Y-%m-%d",    # 2024-01-01
-        "%d/%m/%Y",    # 01/01/2024
-        "%d/%m/%y",    # 01/01/24
-        "%m/%d/%Y",    # 01/12/2024 (американский)
+        "%d.%m.%Y",
+        "%d.%m.%y",
+        "%Y-%m-%d",
+        "%d/%m/%Y",
+        "%d/%m/%y",
+        "%d.%m.%Y %H:%M:%S",
+        "%d.%m.%Y %H:%M",
     ]
 
     for fmt in date_formats:
@@ -295,17 +344,18 @@ def _parse_date(value) -> pd.Timestamp | None:
         except (ValueError, TypeError):
             continue
 
-    # Последняя попытка — автоопределение
     try:
         return pd.to_datetime(value, dayfirst=True)
     except (ValueError, TypeError):
         return None
 
 
-def _parse_amount(value) -> float | None:
+def _parse_amount(value) -> "float | None":
     """
-    Парсит сумму из строки.
-    Поддерживает русский формат: 1 234 567,89 → 1234567.89
+    Парсит сумму. Поддерживает:
+    - Русский формат: 1 234 567,89
+    - Отрицательные: -1 500,00
+    - Пустые строки → None
     """
     if not value or str(value).strip() == "":
         return None
@@ -314,11 +364,11 @@ def _parse_amount(value) -> float | None:
         cleaned = (
             str(value)
             .strip()
-            .replace("\xa0", "")   # неразрывный пробел
-            .replace(" ", "")      # обычный пробел
-            .replace(",", ".")     # запятая → точка
+            .replace("\xa0", "")
+            .replace(" ", "")
+            .replace(",", ".")
         )
-        # Убираем символы валюты
+        # Оставляем только цифры, точку и знак минуса
         cleaned = "".join(c for c in cleaned if c.isdigit() or c in ".+-")
         return float(cleaned) if cleaned else None
     except (ValueError, TypeError):
@@ -337,7 +387,7 @@ if __name__ == "__main__":
 
     if result["success"]:
         print(f"\n✓ Успешно! {result['message']}")
-        print("Теперь можешь запустить дашборд: streamlit run app.py")
+        print("Теперь запусти дашборд: streamlit run app.py")
     else:
         print(f"\n✗ Ошибка!")
         print(result["message"])
